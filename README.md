@@ -53,7 +53,7 @@ Without the flag, the lifting uses both fixes. Rerunning the lifting of `4125e99
 
 ## Reproducing experimental results
 
-The experiments run on Slurm with scut, which orders tasks instance by instance so that all configurations for an instance tend to run on the same node. Install it from its repository with `uv tool install`, and prepare the environment with `uv sync --all-extras` (the experiments use Gurobi for the lifting subproblems). The shebang of `main.py` points `uv` at the checkout location on the cluster; adjust it if yours differs.
+The experiments run on Slurm with scut (version 0.8 or later, for its postprocess hook), which orders tasks instance by instance so that all configurations for an instance tend to run on the same node. Install it from its repository with `uv tool install`, and prepare the environment with `uv sync --all-extras` (the experiments use Gurobi for the lifting subproblems). The shebang of `main.py` points `uv` at the checkout location on the cluster; adjust it if yours differs.
 
 There is one configuration per experiment of the paper in `slurm/configs/`:
 
@@ -66,28 +66,54 @@ There is one configuration per experiment of the paper in `slurm/configs/`:
 Every configuration runs each instance without lifting (`base-*`), with the corrected lifting (`lift-*`) and with the paper's lifting (`lift-cp26-*`: the main-text lifting, or in `scheduling-budgeted.toml` that of Appendix C), for each solver configuration; the header of each file lists the exact arms. All of them also take `pumpkin_repo` and `pumpkin_commit` (the Pumpkin checkout that MiniZinc runs, and the commit it must be at; `unl.toml` additionally takes `unl_repo` and `unl_commit`, the checkout `unl_binary` is built from and its commit), `cpsat_binary` (except `unl.toml`), `workspace` (where the results go; use a different one per configuration), `project_dir` (this checkout) and `glob` (the instances, relative to each data directory):
 
 ```bash
+scut doctor   # once per cluster: submission quota, default account, node features; read any warning
 scut build slurm/configs/scheduling.toml \
   -Dworkspace=<workspace> -Dproject_dir=<checkout> \
   -Drcpsp=<data>/rcpsp -Drcpsp_max=<data>/rcpsp-max \
   -Dpumpkin_repo=<pumpkin checkout> -Dpumpkin_commit=<commit> \
   -Dcpsat_binary=<or-tools>/bin/fzn-cp-sat \
   -Dglob='**/*.dzn'
-scut plan     # prints one fully resolved command line
+scut plan     # prints one fully resolved command line, and the pinned dependencies
 scut submit   # re-run until the backlog is drained, as it respects the submission quota
+scut status   # task counts, and the state of the postprocess job
 ```
 
-Each configuration declares the solvers, MiniZinc and this checkout as dependencies. `scut build` fingerprints them (commit, binary hash, `minizinc --solvers-json`) and `scut submit` refuses to run once any of them has changed, so all runs of a campaign use the same builds. `scut plan` prints what was pinned. The checkout must be clean: commit or stash changes before building.
+Run all of these on the cluster's login node.
 
-To run a pilot first, build the same configuration with a narrower pattern such as `-Dglob='**/*1.dzn'`. Keep a leading wildcard, so that the runs are named the same way as in the full campaign.
+Each configuration declares the solvers, MiniZinc and this checkout as dependencies. `scut build` fingerprints them (commit, binary hash, `minizinc --solvers-json`) and `scut submit` refuses to run once any of them has changed, so all runs of a campaign use the same builds. `scut plan` prints what was pinned. The checkout must be clean (commit or stash changes before building, and do not leave untracked files in it) and must stay at the commit it was built at until the campaign, including its postprocess job, is over: the job runs `report/export.py` from `project_dir`.
 
-Once the runs are done, `report/export.py` collects them into the same CSV layouts as those used for the paper, plus the columns `experiment`, `lifting_behavior` and `node`:
+To run a pilot first, build the same configuration with a narrower pattern such as `-Dglob='**/*1.dzn'`. Keep a leading wildcard, so that the runs are named the same way as in the full campaign. Check `scut plan --index N` for one task of each level of `solver` and `lifting` before the full campaign.
+
+### Collecting the results
+
+Every configuration ends with a `[postprocess]` job: scut queues it after the last array, and it runs `report/export.py` on the campaign on 4 CPUs, so nothing needs starting by hand. The script takes each run's exit code and times from `summary.json` (one file instead of one per run) and parses the runs' output in parallel, as in scut's `examples/pi-array/report.py`. `scut status` shows its state (`waiting for the campaign to finish`, `generation N in flight`, `landed`, `failed` or `skipped`). It lands in the campaign directory:
+
+```
+<workspace>/experiments/<N>/postprocess/latest/
+    runs.csv      # the report table (one row per solution or bound change)
+    bounds.csv    # the best lifted cuts, one row per lifted run
+    sacct.txt     # the raw Slurm accounting that the node, state and peak memory come from
+    summary.json  # every task's outcome.json in one file, written by scut
+```
+
+(`<workspace>/experiments/latest` is the newest campaign.) Things to know:
+
+* The job waits in the queue like any other, so on a busy cluster it can start hours after the last task has ended. `generation N in flight` is waiting, not failure; do not cancel and resubmit it, which resets its age.
+* It does not run for a campaign that was halted (a dependency changed) or cancelled (tasks without an outcome): the state is `skipped`, and `postprocess/<N>/outcome.json` says why. Look into `stderr` of a `failed` generation; after fixing the script, `scut submit --postprocess` runs it again as a new generation (earlier ones are never overwritten).
+* New work (a rerun of failed tasks, `scut build --extend`) makes the next `scut submit` replace a hook that has not finished with one that follows the new work.
+* Check `scut status --json` for `produced`/`failed` counts, and look at the `status` column of `runs.csv`/`bounds.csv` (`ok`, `timeout`, `memout`, `failed`) before analysing anything: runs that never finished the lifting have `preprocessing_completed` false in `bounds.csv`.
+* After the campaign, `scut nodes` writes which node (and CPU type) ran each task to `nodes.tsv` and warns when the partition mixed CPU types. The `node` column of the CSVs carries the same information.
+* If the job's `sacct` is unavailable, the CSVs are still written, but `node`, and the peak memory of those runs, are empty and the job's `stderr` says so. Rerun the export on the login node (below).
+
+To produce the tables elsewhere (a copy of the campaign directory on your own machine, no Slurm needed), run the export by hand; `export.py` is standard library only, and finds the runs under the directory it is given, wherever that is:
 
 ```bash
-uv run report/export.py <workspace>/experiments/latest \
-  -o runs.csv -b bounds.csv --sacct-file sacct.txt
+python3 report/export.py <copy of experiments/N> -o runs.csv -b bounds.csv -j 8 \
+  --sacct-file <copy of experiments/N>/postprocess/latest/sacct.txt \
+  --summary <copy of experiments/N>/postprocess/latest/summary.json
 ```
 
-It has to run where `sacct` is available the first time; `--sacct-file` keeps the Slurm accounting for later runs of the script.
+or, to redo the job where Slurm is, `scut submit --postprocess` in the checkout. `-j` is the number of worker processes parsing runs (by default the CPUs Slurm gave the job, `SLURM_CPUS_PER_TASK`, else those the process may use; the hook asks for 4, see `[postprocess]` in the config). The CSVs do not depend on it. The `--sacct-file` keeps the Slurm accounting for later runs of the script: it is read if it exists, and used without sacct.
 
 The solver configurations used in the experiments are:
 

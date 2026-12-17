@@ -27,6 +27,8 @@ import argparse
 from copy import deepcopy
 import csv
 import json
+import multiprocessing
+import os
 from pathlib import Path
 import shlex
 import subprocess
@@ -37,6 +39,29 @@ SACCT_FIELDS = ["JobID", "State", "Elapsed", "MaxRSS", "NodeList"]
 SACCT_CHUNK = 200
 # Slurm states of a job that is not over yet: its accounting is not final
 ACTIVE_STATES = {"PENDING", "RUNNING", "REQUEUED", "RESIZING", "SUSPENDED", "CONFIGURING", "COMPLETING"}
+
+
+def cpus_given():
+    """The CPUs this job may use: what Slurm allotted, else those this process may run on."""
+    allotted = os.environ.get("SLURM_CPUS_PER_TASK")
+    return int(allotted) if allotted else len(os.sched_getaffinity(0))
+
+
+def load_summary(summary_file, tasks):
+    """Task id -> its outcome, from scut's summary.json (one file instead of one per run).
+
+    An entry counts only for the Slurm job the task ran as; a task run again since, or one without
+    an outcome in the summary, is read from its run dir.
+    """
+    if summary_file is None:
+        return {}
+    entries = json.loads(summary_file.read_text())["tasks"]
+    outcomes = {}
+    for task in tasks:
+        entry = entries.get(task["id"])
+        if entry and entry.get("outcome") and entry.get("slurm_job_id") == task.get("slurm_job_id"):
+            outcomes[task["id"]] = entry["outcome"]
+    return outcomes
 
 
 def query_sacct(job_ids):
@@ -226,13 +251,13 @@ def run_status(outcome, meta, acct):
     return None if state is None else "failed"
 
 
-def base_row_for(task, experiment, acct_by_job):
+def base_row_for(task, experiment, acct_by_job, outcome=None):
     run_dir = Path(task["run_dir"])
     if not (run_dir / "argv.json").exists():
         return None  # never started
     argv = json.loads((run_dir / "argv.json").read_text())
-    outcome = read_outcome(run_dir)
-    meta = final_meta(run_dir)
+    outcome = outcome or read_outcome(run_dir)
+    meta = final_meta(run_dir) if outcome is None or "program_exited_at_us" not in outcome else None
     acct = acct_by_job.get(task.get("slurm_job_id") or "", {})
     status = run_status(outcome, meta, acct)
     if status is None:
@@ -241,13 +266,12 @@ def base_row_for(task, experiment, acct_by_job):
     row["exit_code"] = (outcome["exit_code"] if outcome is not None
                         else meta["exit_code"] if meta is not None else None)
     if status == "ok":
-        # argv.json is written right before the program starts; outcome.json (or, for runs from
-        # before it, the final meta event) right after it exits
-        started = (run_dir / "argv.json").stat().st_mtime
-        if outcome is not None and "finished_at" in outcome:
-            row["full_time"] = outcome["finished_at"] - started
-        elif meta is not None and "_ts" in meta:
-            row["full_time"] = meta["_ts"] - started
+        # The program's own span, as scut's wrapper timestamps it (integer microseconds): Slurm's
+        # elapsed time also covers the wrapper's dependency hashing
+        if outcome is not None and outcome.get("program_started_at_us") and outcome.get("program_exited_at_us"):
+            row["full_time"] = (outcome["program_exited_at_us"] - outcome["program_started_at_us"]) * 1e-6
+        elif meta is not None and "_ts" in meta:  # runs from before outcome.json had the times
+            row["full_time"] = meta["_ts"] - (run_dir / "argv.json").stat().st_mtime
         else:
             row["full_time"] = acct.get("elapsed")
         row["peak_memory"] = acct.get("max_rss")
@@ -358,11 +382,123 @@ def parse_cpsat_verbose(base_row, stdout):
     return rows
 
 
+def rebase_run_dirs(meta, campaign_dir):
+    """Put every run dir under `campaign_dir`, where the campaign is now.
+
+    tasks.json records absolute run dirs of the machine that built the campaign, which find nothing
+    on a copy (or from the postprocess hook, if the campaign was moved): they lie under
+    `meta["campaign_dir"]`, so they are found again relative to it.
+    """
+    built_in = meta.get("campaign_dir")
+    if built_in is None or str(Path(built_in)) == str(campaign_dir):
+        return
+    for task in meta["tasks"]:
+        try:
+            task["run_dir"] = str(campaign_dir / Path(task["run_dir"]).relative_to(built_in))
+        except ValueError:
+            pass  # not under it: as recorded
+
+
+def parse_task(task):
+    """The report rows of one run, and its row of the bounds table (None unless it is lifted).
+
+    Returns None for a run that has not finished. Runs in a worker process: `EXPERIMENT` and
+    `ACCT_BY_JOB` are set by `init_worker`.
+    """
+    base_row = base_row_for(task, EXPERIMENT, ACCT_BY_JOB, OUTCOMES.get(task["id"]))
+    if base_row is None:
+        return None  # not finished
+    run_dir = Path(task["run_dir"])
+    base_row['n_added_cumulative'] = 0
+    base_row['n_added_disjunctive'] = 0
+    base_row['elastic_lower_bound'] = 0.0
+    base_row['best_lhs'] = None
+    base_row['best_rhs'] = None
+    base_row['preprocessing_completed'] = False
+    # Read preprocessing time from stderr
+    with (run_dir / "stderr").open() as f:
+        current_lhs = None
+        current_rhs = None
+        for line in f:
+            if 'Preprocessing phase completed in' in line:
+                base_row['preprocessing_time'] = 1e-3 * int(line.split()[-2])
+                base_row['preprocessing_completed'] = True
+            elif "lifting subproblems" in line:
+                base_row['n_lifting_subproblems'] = int(line.split()[-3])
+            elif "candidate cumulative constraints" in line:
+                base_row['n_candidate_constraints'] = int(line.split()[-4])
+            elif '≤' in line:
+                base_row['n_added_cumulative'] += 1
+                if line.split('≤')[1].strip() == '1':
+                    base_row['n_added_disjunctive'] += 1
+                current_lhs, current_rhs = line.split('≤')
+                current_rhs = int(current_rhs)
+                *_, current_lhs = current_lhs.split(' | ')
+                _, current_lhs = current_lhs.split(' - ')
+                current_lhs = [
+                    [
+                        int(term.replace('[', '').replace(']', ''))
+                        for term in token.split('*')
+                    ]
+                    for token in current_lhs.split(' + ')
+                ]
+            elif 'Elastic lower bound' in line:
+                lb = float(line.split(': ')[-1].strip())
+                if lb > base_row['elastic_lower_bound']:
+                    base_row['elastic_lower_bound'] = lb
+                    base_row['best_lhs'] = current_lhs
+                    base_row['best_rhs'] = json.dumps(current_rhs)
+    # Write all objective claims in stdout
+    rows = list()
+    # --- Determine if the problem is UNSAT and write the last row accordingly
+    status = 'sat'
+    with (run_dir / "stdout").open() as f:
+        for line in f:
+            if "=UNSAT" in line:
+                status = 'unsat'
+                break
+            elif "=UNKNOWN" in line:
+                status = 'unknown'
+                break
+    if status == 'unknown':
+        # CP-SAT dual search reports UNKNOWN when it fails to discover a solution;
+        # process the output
+        if base_row['solver'] == 'cp-sat' and base_row['search_direction'] == 'dual':
+            status = 'sat'
+    base_row['instance_status'] = status
+
+    if base_row['solver'] == 'cp-sat' and base_row['search_direction'] == 'dual':
+        rows = parse_cpsat_verbose(
+            deepcopy(base_row),
+            (run_dir / "stdout").read_text()
+        )
+    else:
+        rows = parse_mzn(
+            deepcopy(base_row),
+            (run_dir / "stdout").read_text()
+        )
+
+    return rows, (base_row if base_row['lift'] else None)
+
+
+EXPERIMENT = None
+ACCT_BY_JOB = None
+OUTCOMES = {}
+
+
+def init_worker(experiment, acct_by_job, outcomes):
+    global EXPERIMENT, ACCT_BY_JOB, OUTCOMES
+    EXPERIMENT, ACCT_BY_JOB, OUTCOMES = experiment, acct_by_job, outcomes
+
+
 def main(args):
-    meta = json.loads((args.experiment_dir / "tasks.json").read_text())
+    campaign_dir = args.experiment_dir.resolve()  # `latest` -> its number
+    meta = json.loads((campaign_dir / "tasks.json").read_text())
+    rebase_run_dirs(meta, campaign_dir)
     experiment = meta["slurm"]["experiment_name"]
     tasks = meta["tasks"]
     acct_by_job = load_sacct(tasks, args.sacct_file)
+    outcomes = load_summary(args.summary, tasks)
     with args.output_file.open("w") as csvfile, args.bounds_output_file.open("w") as boundfile:
         writer = csv.DictWriter(
             csvfile,
@@ -417,85 +553,27 @@ def main(args):
             extrasaction='ignore',
         )
         bound_writer.writeheader()
-        for index, task in enumerate(tasks):
-            base_row = base_row_for(task, experiment, acct_by_job)
-            if base_row is None:
-                continue
-            run_dir = Path(task["run_dir"])
-            base_row['n_added_cumulative'] = 0
-            base_row['n_added_disjunctive'] = 0
-            base_row['elastic_lower_bound'] = 0.0
-            base_row['best_lhs'] = None
-            base_row['best_rhs'] = None
-            base_row['preprocessing_completed'] = False
-            # Read preprocessing time from stderr
-            with (run_dir / "stderr").open() as f:
-                current_lhs = None
-                current_rhs = None
-                for line in f:
-                    if 'Preprocessing phase completed in' in line:
-                        base_row['preprocessing_time'] = 1e-3 * int(line.split()[-2])
-                        base_row['preprocessing_completed'] = True
-                    elif "lifting subproblems" in line:
-                        base_row['n_lifting_subproblems'] = int(line.split()[-3])
-                    elif "candidate cumulative constraints" in line:
-                        base_row['n_candidate_constraints'] = int(line.split()[-4])
-                    elif '≤' in line:
-                        base_row['n_added_cumulative'] += 1
-                        if line.split('≤')[1].strip() == '1':
-                            base_row['n_added_disjunctive'] += 1
-                        current_lhs, current_rhs = line.split('≤')
-                        current_rhs = int(current_rhs)
-                        *_, current_lhs = current_lhs.split(' | ')
-                        _, current_lhs = current_lhs.split(' - ')
-                        current_lhs = [
-                            [
-                                int(term.replace('[', '').replace(']', ''))
-                                for term in token.split('*')
-                            ]
-                            for token in current_lhs.split(' + ')
-                        ]
-                    elif 'Elastic lower bound' in line:
-                        lb = float(line.split(': ')[-1].strip())
-                        if lb > base_row['elastic_lower_bound']:
-                            base_row['elastic_lower_bound'] = lb
-                            base_row['best_lhs'] = current_lhs
-                            base_row['best_rhs'] = json.dumps(current_rhs)
-            # Write all objective claims in stdout
-            rows = list()
-            # --- Determine if the problem is UNSAT and write the last row accordingly
-            status = 'sat'
-            with (run_dir / "stdout").open() as f:
-                for line in f:
-                    if "=UNSAT" in line:
-                        status = 'unsat'
-                        break
-                    elif "=UNKNOWN" in line:
-                        status = 'unknown'
-                        break
-            if status == 'unknown':
-                # CP-SAT dual search reports UNKNOWN when it fails to discover a solution;
-                # process the output
-                if base_row['solver'] == 'cp-sat' and base_row['search_direction'] == 'dual':
-                    status = 'sat'
-            base_row['instance_status'] = status
-
-            if base_row['solver'] == 'cp-sat' and base_row['search_direction'] == 'dual':
-                rows = parse_cpsat_verbose(
-                    deepcopy(base_row),
-                    (run_dir / "stdout").read_text()
-                )
-            else:
-                rows = parse_mzn(
-                    deepcopy(base_row),
-                    (run_dir / "stdout").read_text()
-                )
-
-            print(f'Parsed {index} out of {len(tasks)}', end='\r')
-            for row in rows:
-                writer.writerow(row)
-            if base_row['lift']:
-                bound_writer.writerow(base_row)
+        # Runs are independent, so they are parsed by a pool of workers (the CPUs of the job); the
+        # results come back in task order, so the CSVs do not depend on the number of workers
+        init_worker(experiment, acct_by_job, outcomes)
+        if args.jobs > 1:
+            pool = multiprocessing.Pool(args.jobs, init_worker, (experiment, acct_by_job, outcomes))
+            results = pool.imap(parse_task, tasks, chunksize=16)
+        else:
+            pool = None
+            results = map(parse_task, tasks)
+        for index, result in enumerate(results):
+            if result is not None:
+                rows, bound_row = result
+                for row in rows:
+                    writer.writerow(row)
+                if bound_row is not None:
+                    bound_writer.writerow(bound_row)
+            print(f'Parsed {index + 1} out of {len(tasks)}', end='\r', file=sys.stderr)
+        if pool is not None:
+            pool.close()
+            pool.join()
+        print(file=sys.stderr)
 
 
 if __name__ == "__main__":
@@ -524,6 +602,21 @@ if __name__ == "__main__":
         type=Path,
         default=None,
         help="Cache of the raw sacct output: read if it exists, otherwise written after querying sacct",
+    )
+    parser.add_argument(
+        "--summary",
+        type=Path,
+        default=None,
+        help="scut's summary.json of the campaign (postprocess/<N>/summary.json): the outcomes are "
+             "read from it instead of from each run dir",
+    )
+    parser.add_argument(
+        "--jobs",
+        "-j",
+        type=int,
+        default=cpus_given(),
+        help="Number of worker processes parsing runs (default: the CPUs of the Slurm job, else those "
+             "this process may use)",
     )
     args = parser.parse_args()
     main(args)

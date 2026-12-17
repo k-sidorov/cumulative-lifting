@@ -30,7 +30,7 @@
 #   scut plan      # one fully resolved argv, before spending an array on it
 #   scut submit    # re-runnable: drains as much of the backlog as the quota allows
 #   scut nodes     # after completion: which node ran each task
-#   report/export.py ${workspace}/experiments/latest -o runs.csv -b bounds.csv
+#   # the report is produced by the [postprocess] job (see below); results: ${workspace}/experiments/latest/postprocess/latest/{runs,bounds}.csv
 
 experiment_root = "${workspace}/experiments"
 
@@ -90,6 +90,27 @@ command = [
     "-t", "3600000",
 ]
 output_envs = true
+
+# --- postprocess ----------------------------------------------------------------------------------
+# Once the last task has ended, scut runs this as one more job (and `scut status` shows its state):
+# the CSVs of the report land in postprocess/<N>/, with postprocess/latest pointing at the newest
+# successful generation. Reads the outcomes from scut's summary.json, and parses the runs in
+# parallel over the job's CPUs (as scut's examples/pi-array/report.py does). Plain `python3` of the node: report/export.py is stdlib-only. It takes the
+# campaign dir (not tasks.json) and finds the run dirs under it, so it also works on a copy; sacct
+# output is cached next to the CSVs, so that a later local run of the script needs no Slurm. After
+# a copy, run it by hand: python3 report/export.py <copy> -o runs.csv -b bounds.csv --sacct-file <copy>/postprocess/latest/sacct.txt
+[postprocess]
+command = [
+    "python3", "${project_dir}/report/export.py", "${campaign_dir}",
+    "-o", "${postprocess_dir}/runs.csv",
+    "-b", "${postprocess_dir}/bounds.csv",
+    "--sacct-file", "${postprocess_dir}/sacct.txt",
+    "--summary", "${summary_json}",
+]
+time_limit_minutes = 120
+cpus = 4        # export.py parses runs on all of them (its --jobs defaults to the job's CPUs), and
+                # scut reads the summary's outcomes this many at a time
+mem_per_cpu = 2000
 
 [slurm]
 experiment_name = "schedule"
