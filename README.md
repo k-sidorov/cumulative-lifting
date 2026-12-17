@@ -63,14 +63,14 @@ There is one configuration per experiment of the paper in `slurm/configs/`:
 | `scheduling-budgeted.toml` | Lifting with at most 20000 subproblems (`-l`) on large RCPSP/max instances | `rcpsp_max_large` |
 | `unl.toml` | Comparison with Pumpkin's disjointness extension | `rcpsp`, `rcpsp_max`, `unl_binary` |
 
-Every configuration runs each instance without lifting (`base-*`), with the corrected lifting (`lift-*`) and with the paper's lifting (`lift-cp26-*`: the main-text lifting, or in `scheduling-budgeted.toml` that of Appendix C), for each solver configuration; the header of each file lists the exact arms. All of them also take `pumpkin_repo` and `pumpkin_commit` (the Pumpkin checkout that MiniZinc runs, and the commit it must be at; `unl.toml` additionally takes `unl_repo` and `unl_commit`, the checkout `unl_binary` is built from and its commit), `cpsat_binary` (except `unl.toml`), `workspace` (where the results go; use a different one per configuration), `project_dir` (this checkout) and `glob` (the instances, relative to each data directory):
+Every configuration runs each instance without lifting (`base-*`), with the corrected lifting (`lift-*`) and with the paper's lifting (`lift-cp26-*`: the main-text lifting, or in `scheduling-budgeted.toml` that of Appendix C), for each solver configuration; the header of each file lists the exact arms. All of them also take `pumpkin_repo` (the Pumpkin checkout that MiniZinc runs; it must be at commit `5ab25ff`, the Pumpkin version of the paper, which is pinned in the configs and refused otherwise; `unl.toml` additionally takes `unl_repo` and `unl_commit`, the checkout `unl_binary` is built from and its commit), `cpsat_binary` (except `unl.toml`), `workspace` (where the results go; use a different one per configuration), `project_dir` (this checkout) and `glob` (the instances, relative to each data directory):
 
 ```bash
 scut doctor   # once per cluster: submission quota, default account, node features; read any warning
 scut build slurm/configs/scheduling.toml \
   -Dworkspace=<workspace> -Dproject_dir=<checkout> \
   -Drcpsp=<data>/rcpsp -Drcpsp_max=<data>/rcpsp-max \
-  -Dpumpkin_repo=<pumpkin checkout> -Dpumpkin_commit=<commit> \
+  -Dpumpkin_repo=<pumpkin checkout> \
   -Dcpsat_binary=<or-tools>/bin/fzn-cp-sat \
   -Dglob='**/*.dzn'
 scut plan     # prints one fully resolved command line, and the pinned dependencies

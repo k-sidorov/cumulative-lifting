@@ -15,7 +15,7 @@
 #
 # Build, inspect and submit with:
 #   scut build slurm/configs/unl.toml -Dworkspace=... -Dproject_dir=... -Dunl_binary=.../target/release/examples/rcpsp \
-#       -Dunl_repo=... -Dunl_commit=... -Dpumpkin_repo=... -Dpumpkin_commit=... -Drcpsp=... -Drcpsp_max=... -Dglob='**/*.dzn' -v
+#       -Dunl_repo=... -Dunl_commit=... -Dpumpkin_repo=... -Drcpsp=... -Drcpsp_max=... -Dglob='**/*.dzn' -v
 #   scut plan && scut submit
 #   scut nodes
 #   # the report is produced by the [postprocess] job (see below); results: ${workspace}/experiments/latest/postprocess/latest/{runs,bounds}.csv
@@ -37,7 +37,7 @@ git = "${project_dir}"    # main.py, its modules, and uv.lock (incl. gurobipy) v
 
 [dependency.pumpkin]
 git = "${pumpkin_repo}"                                 # the source, which must be at...
-expect = "${pumpkin_commit}"                            # ...the Pumpkin version of the paper
+expect = "5ab25fffe9a931c6ed1e9f9c8f3187f167fdfbd1"  # ...the Pumpkin of the paper: the last commit before the deadline (2026-03-14)
 file = "${pumpkin_repo}/target/release/pumpkin-solver"  # the binary its .msc points to
 
 [dependency.unl]
